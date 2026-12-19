@@ -83,7 +83,7 @@ and restores `in_place_first_pending` so its load-to-first-read barrier is prese
 Consecutive reads whose preceding draws all have the flag need no additional barrier.
 A pass that reads no attachment, such as Mercury's wallpaper mesh, gains no barrier.
 
-On ARM's proprietary Mali driver (`Core::raster_order_all`) every pipeline made against an
+On ARM's proprietary Mali driver and Mesa Turnip (`Core::raster_order_all`) every pipeline made against an
 ordered subpass takes the colour-blend flag, whether or not it reads an input attachment.
 No draw is then left unflagged, so `in_place_unflagged` records no barrier. The first read of
 each rendering instance keeps its load-to-read barrier (`in_place_first_pending`). On Mali each

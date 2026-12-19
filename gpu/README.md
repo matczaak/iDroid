@@ -597,7 +597,7 @@ the copy-form reference from about 73,662 differing pixels to zero.
   enables `VK_EXT_rasterization_order_attachment_access` where available. With this
   feature, iDroid skips per-draw barriers after the first load-to-read barrier.
 - Always order the load before the first in-place read with a `BY_REGION` barrier.
-  On ARM's proprietary Mali driver every pipeline of an ordered own-inputs subpass takes the
+  On ARM's proprietary Mali driver and Mesa Turnip every pipeline of an ordered own-inputs subpass takes the
   rasterization-order flag, so no later read needs a barrier after a draw that reads nothing
   ([in-place attachment reads](../docs/gpu/in-place-attachment-reads.md)).
 - On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
