@@ -1,1 +1,12 @@
 u_gralloc-query-GraphicBufferMapper-modifier-in-fall.patch
+tu-kgsl-support-VK_EXT_external_memory_host-via-MAP_.patch
+tu-keep-GMEM-for-feedback-loop-passes-without-barrie.patch
+tu-autotune-keep-GMEM-on-small-passes-when-already-i.patch
+tu-autotune-throttle-BANDWIDTH-per-tile-ZPASS_DONE-s.patch
+tu-pass-account-for-transient-and-feedback-loop-atta.patch
+ir3-nir-mark-in-hull-readonly-global-loads-speculata.patch
+tu-autotune-use-GMEM-for-large-clear-transient-small.patch
+tu-force-sysmem-for-feedback-loop-passes-with-unload.patch
+tu-autotune-early-return-GMEM-when-BANDWIDTH-statica.patch
+ir3-nir-scan-past-divergent-FS-discards-and-chained-.patch
+ir3-ignore-preamble-blocks-in-uses_significant_16bit.patch

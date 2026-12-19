@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 14:37:24 +0100
+Subject: [PATCH] tu: force sysmem for feedback-loop passes with unloaded
+ stored attachments
+
+A feedback-loop draw samples from sysmem rather than GMEM. If a stored
+attachment uses LOAD_OP_DONT_CARE (or LOAD_OP_CLEAR), sysmem does not
+hold a valid pre-renderpass image and keeping GMEM can read stale or
+uninitialized sysmem data. Fall back to sysmem whenever any stored
+attachment is not loaded.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index f80ab80b1a8f67c9388e2f84c7d3ab6a652a2512..c6264ad43d49342d71d061478e1f7560214098bd 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1541,21 +1541,23 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+    }
+ 
+    if (cmd->state.rp.has_feedback_loop) {
+-      bool has_clear = cmd->state.rp.has_clear_attachment;
++      bool has_clear_or_unloaded = cmd->state.rp.has_clear_attachment;
+       for (uint32_t i = 0; i < cmd->state.pass->attachment_count; i++) {
+-         if (cmd->state.pass->attachments[i].clear_mask) {
+-            has_clear = true;
++         const struct tu_render_pass_attachment *att =
++            &cmd->state.pass->attachments[i];
++         if (att->clear_mask || (att->store && !att->load)) {
++            has_clear_or_unloaded = true;
+             break;
+          }
+       }
+       if (cmd->state.rp.has_feedback_loop_barrier ||
+-          has_clear ||
++          has_clear_or_unloaded ||
+           cmd->state.pass->subpass_count > 1) {
+          perf_debug(
+             cmd->device,
+             "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
+          cmd->state.rp.force_render_mode_reason =
+-            "VK_EXT_attachment_feedback_loop_layout with barrier, clear, or multiple subpasses";
++            "VK_EXT_attachment_feedback_loop_layout with barrier, clear, unloaded attachment, or multiple subpasses";
+          return true;
+       }
+    }

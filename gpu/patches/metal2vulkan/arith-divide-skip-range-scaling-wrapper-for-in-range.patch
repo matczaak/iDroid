@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 14:42:28 +0100
+Subject: [PATCH] arith/divide: skip range-scaling wrapper for in-range
+ constants and ARCP half
+
+When the divisor of a precise float or half division is a known
+compile-time constant already within Vulkan's valid OpFDiv range
+(|y| <= 2^126 for f32; y == 0 or 2^-14 <= |y| <= 2^14 for f16), the
+range-scaling wrapper (FAbs, comparisons, selects, two FMuls) is a
+no-op and can be omitted. Likewise, for half divisions with FastMath::ARCP
+under 16-bit float controls, emit the 16-bit OpFDiv directly without the
+7-instruction scaling wrapper, matching float FastDivide.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ crates/metal2vulkan/src/lower/arith/divide.rs | 58 ++++++++++++++++++-
+ crates/metal2vulkan/src/lower/arith/mod.rs    |  9 +--
+ 2 files changed, 60 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/lower/arith/divide.rs b/crates/metal2vulkan/src/lower/arith/divide.rs
+index f0a76a7d5780553dc8795000d0d0e99a893c2b60..3509109cbf537b92cf40f722160c78fd23f1ac69 100644
+--- a/crates/metal2vulkan/src/lower/arith/divide.rs
++++ b/crates/metal2vulkan/src/lower/arith/divide.rs
+@@ -17,7 +17,7 @@ use crate::lower::arith::ops::{f16_splat, float_ty, fsplat};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::{BResult, BuildError, TypeRule};
+ use crate::spirv::ids::Value;
+-use crate::spirv::ir::{BinOp, ConvOp, GlslOp};
++use crate::spirv::ir::{BinOp, ConstKind, Constant, ConvOp, GlslOp, ValueOrigin};
+ 
+ /// Whether the float binary operator `op` with fast-math flags `fmf` on format `fmt` is Metal's
+ /// precise division: an `fdiv` on `float` without `arcp`, or on `half` under every flag set (the
+@@ -51,9 +51,23 @@ pub fn native_words(f: Form) -> u32 {
+ /// On `half`, in a module that computes under the 16-bit float controls
+ /// (`ModuleBuilder::half_controls`), the device's 16-bit `OpFDiv` ([`native_16`]); otherwise the
+ /// `float` quotient of the widened operands, as on `float`, rounded to `half`.
++#[cfg(test)]
+ pub fn native(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, y: Value) -> BResult<Value> {
++    native_with(fb, f, x, y, false)
++}
++
++/// Like [`native`], but when `fast` holds (`FastMath::ARCP`), skips the out-of-range divisor
++/// scaling wrapper on `half` 16-bit divisions (matching `float` `FastDivide`). Also skips the
++/// scaling wrapper whenever `y` is a known compile-time constant already in Vulkan's valid range.
++pub fn native_with(
++    fb: &mut FunctionBuilder<'_>,
++    f: Form,
++    x: Value,
++    y: Value,
++    fast: bool,
++) -> BResult<Value> {
+     match f.float_fmt() {
+-        Some(FloatFmt::Half) if fb.module().half_controls() => native_16(fb, f, x, y),
++        Some(FloatFmt::Half) if fb.module().half_controls() => native_16(fb, f, x, y, fast),
+         Some(FloatFmt::F32) => scaled(fb, f, x, y),
+         Some(FloatFmt::Half) => {
+             let q = scaled(fb, f, x, y)?;
+@@ -63,9 +77,32 @@ pub fn native(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, y: Value) -> BRes
+     }
+ }
+ 
++/// True when `y` is a known compile-time `f32` scalar or vector constant whose every lane satisfies
++/// `pred`.
++fn const_f32_lanes_match(fb: &mut FunctionBuilder<'_>, y: Value, pred: impl Fn(f32) -> bool) -> bool {
++    let Ok(ValueOrigin::Const(c)) = fb.origin(y) else {
++        return false;
++    };
++    let consts = fb.module().consts();
++    let Ok(def) = consts.get(c) else {
++        return false;
++    };
++    let check_bits = |bits: u64| pred(f32::from_bits(bits as u32));
++    match &def.kind {
++        ConstKind::Plain(Constant::Scalar { bits, .. }) => check_bits(bits.0),
++        ConstKind::Plain(Constant::Composite { parts, .. }) => parts
++            .iter()
++            .all(|p| consts.scalar_bits(*p).is_some_and(|b| check_bits(b.0))),
++        _ => false,
++    }
++}
++
+ /// `float` `x / y` on form `f`'s container, the operands of a divisor past `2^126` scaled by
+ /// `2^-2` ([`native`]).
+ fn scaled(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, y: Value) -> BResult<Value> {
++    if const_f32_lanes_match(fb, y, |v| !(v.abs() > 2f32.powi(126))) {
++        return fb.binary(BinOp::FDiv, x, y);
++    }
+     let ay = fb.glsl(GlslOp::FAbs, &[y])?;
+     let limit = fsplat(fb, f, 2f64.powi(126))?;
+     let past = fb.binary(BinOp::FOrdGreaterThan, ay, limit)?;
+@@ -86,10 +123,25 @@ fn scaled(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, y: Value) -> BResult<
+ /// (`|x| >= 64`), whose quotient by such a divisor overflows too. The module computes in 16 bits
+ /// ([`narrow::computes_in_16_bits`]), so its entry declares the 16-bit float controls, under which
+ /// denormal operands and results are kept and zeros' signs, infinities and NaNs are IEEE 754's.
+-fn native_16(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, y: Value) -> BResult<Value> {
++fn native_16(
++    fb: &mut FunctionBuilder<'_>,
++    f: Form,
++    x: Value,
++    y: Value,
++    fast: bool,
++) -> BResult<Value> {
++    let skip_scale = fast
++        || const_f32_lanes_match(fb, y, |v| {
++            let a = v.abs();
++            v.is_nan() || a == 0.0 || (a >= 2f32.powi(-14) && a <= 2f32.powi(14))
++        });
+     let (h, w) = (float_ty(fb, f.lanes, 16)?, float_ty(fb, f.lanes, 32)?);
+     let x = fb.convert(ConvOp::FConvert, x, h)?;
+     let y = fb.convert(ConvOp::FConvert, y, h)?;
++    if skip_scale {
++        let q = fb.binary(BinOp::FDiv, x, y)?;
++        return fb.convert(ConvOp::FConvert, q, w);
++    }
+     let ay = fb.glsl(GlslOp::FAbs, &[y])?;
+     // 2^14, 2^-14, 2^-2, 2^10 and 1.
+     let (upper, lower) = (
+diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
+index 77f3fca6dbf2a651669d626091312aeb95c67337..8d06b311ca424dcede6f9389131e2a666e439c32 100644
+--- a/crates/metal2vulkan/src/lower/arith/mod.rs
++++ b/crates/metal2vulkan/src/lower/arith/mod.rs
+@@ -303,6 +303,7 @@ pub enum ArithStrategy {
+     /// `PrecisionNote::NativeDivision`).
+     NativeDivide {
+         form: Form,
++        fast: bool,
+     },
+     Convert {
+         kind: ConvertKind,
+@@ -526,7 +527,7 @@ impl FamilyStrategy for ArithStrategy {
+             S::F16 { form, .. } => ops::f16_binary_words(*form),
+             // The device's division.
+             S::FastDivide { .. } => 16,
+-            S::NativeDivide { form } => divide::native_words(*form),
++            S::NativeDivide { form, .. } => divide::native_words(*form),
+             // The bits' two conversions, the operation, and the mask's and its types' share.
+             S::FNeg { .. } | S::Select => 8,
+             S::Cast { from, to, .. } => 64 + conversion_words(*from, *to),
+@@ -1307,7 +1308,7 @@ fn select_in(
+                     note_rewrites(cx, (*op, *fmf), *a, *b);
+                     fp_env(cx, *fmf, f);
+                     leave_denormals(cx, f);
+-                    let s = S::NativeDivide { form: f };
++                    let s = S::NativeDivide { form: f, fast: fmf.contains(FastMath::ARCP) };
+                     with_nan(cx, s, Some(nan::NanAnswer::Canonical))
+                 }
+                 Held::Float(fmt) if op.is_float() => {
+@@ -2741,9 +2742,9 @@ fn value(
+             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
+             fb.binary_with(crate::spirv::ir::BinOp::FDiv, p, q, *contract)?
+         }
+-        S::NativeDivide { form } => {
++        S::NativeDivide { form, fast } => {
+             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
+-            divide::native(fb, *form, p, q)?
++            divide::native_with(fb, *form, p, q, *fast)?
+         }
+         S::FNeg { .. } => {
+             let p = a(cx, 0)?;

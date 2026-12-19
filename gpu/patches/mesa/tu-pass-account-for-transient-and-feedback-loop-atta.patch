@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 13:24:57 +0100
+Subject: [PATCH] tu/pass: account for transient and feedback-loop attachments
+ in sysmem bandwidth
+
+tu_render_pass_bandwidth_config() previously scored DONT_CARE/DONT_CARE transient attachments and feedback-loop subpasses as zero cost in SYSMEM mode, even though transient attachments stay on-chip in GMEM and feedback loops contend with external memory in SYSMEM.
+
+Upstream-Status: Pending
+
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/vulkan/tu_pass.cc | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index 613ccf51eac49212747c4856c6a8563562b1b267..e78f2dc27d26c36d2a82e39ad20ae7eea0124e48 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -928,6 +928,24 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
+          pass->sysmem_bandwidth_per_pixel +=
+             att->cpp + att->cpp / att->samples;
+       }
++
++      /* Transient/memoryless attachments (neither loaded nor stored) stay
++       * completely on-chip in GMEM, whereas SYSMEM has to back them in DRAM.
++       */
++      if (att->gmem && !att->load && !att->store && !att->will_be_resolved) {
++         pass->sysmem_bandwidth_per_pixel += att->cpp * 2;
++      }
++   }
++
++   /* Feedback-loop subpasses read back the attachment they just wrote. In GMEM
++    * those reads stay on-chip; in SYSMEM they contend with external memory.
++    */
++   for (uint32_t i = 0; i < pass->subpass_count; i++) {
++      const struct tu_subpass *subpass = &pass->subpasses[i];
++      if (subpass->feedback_loop_color || subpass->feedback_loop_ds) {
++         pass->sysmem_bandwidth_per_pixel += 4;
++         break;
++      }
+    }
+ }
+ 

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 14:13:55 +0100
+Subject: [PATCH] tu/autotune: use GMEM for large clear/transient small passes
+ and cold >=10-draw passes
+
+1) For ignore_small_rp (<5 draws), large passes (>=128K pixels) whose GMEM bandwidth is already <= SYSMEM bandwidth before draws (e.g. LOAD_OP_CLEAR + STORE_OP_STORE or transient/memoryless attachments) use GMEM instead of forcing SYSMEM, while tiny passes (<128K pixels) stay in SYSMEM.
+2) In BANDWIDTH mode, when mean_samples == 0 on a cold rp_key with >=10 draws, default to GMEM rather than assuming 0 draw bandwidth and falling back to SYSMEM.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/vulkan/tu_autotune.cc | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index d92d1f3a3b3fda1b456e4c5daefcb7e4e86aacc9..9244b11e43ba62655a0b76645586efcb4c76c2b0 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1082,6 +1082,8 @@ struct tu_autotune::rp_history {
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+          uint64_t mean_samples = mean_samples_passed.get();
++         if (mean_samples == 0 && rp_state->drawcall_count >= 10)
++            return render_mode::GMEM;
+          if (rp_state->drawcall_count && mean_samples > 0.0) {
+             /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+              * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+@@ -1913,6 +1915,28 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       if (config.is_enabled(algorithm::PREFER_GMEM) ||
+           cmd_state->ccu_state == TU_CMD_CCU_GMEM)
+          return forced("Too few draws to tune (keep GMEM)", render_mode::GMEM);
++
++      /* For large render passes where GMEM bandwidth is already <= SYSMEM
++       * bandwidth before draw calls (e.g. LOAD_OP_CLEAR + STORE_OP_STORE or
++       * transient/memoryless attachments), GMEM avoids redundant full-screen
++       * DRAM clear/transient writes while keeping tiny passes in SYSMEM.
++       */
++      uint64_t pass_pixel_count = 0;
++      if (cmd_state->per_layer_render_area) {
++         for (unsigned i = 0; i < pass->num_views; i++) {
++            const VkExtent2D &extent = cmd_state->render_areas[i].extent;
++            pass_pixel_count += (uint64_t)extent.width * extent.height;
++         }
++      } else {
++         const VkExtent2D &extent = cmd_state->render_areas[0].extent;
++         pass_pixel_count = (uint64_t)extent.width * extent.height *
++                            MAX2(pass->num_views, framebuffer->layers);
++      }
++      if (pass_pixel_count >= 128 * 1024 &&
++          pass->sysmem_bandwidth_per_pixel > 0 &&
++          pass->gmem_bandwidth_per_pixel <= pass->sysmem_bandwidth_per_pixel)
++         return forced("Too few draws to tune (large clear/transient GMEM)", render_mode::GMEM);
++
+       return forced("Too few draws to tune", default_mode);
+    }
+ 

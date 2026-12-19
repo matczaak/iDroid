@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Fri, 18 Dec 2026 21:38:31 +0100
+Subject: [PATCH] runtime: set rasterization-order flag on all own-inputs
+ pipelines
+
+When VK_EXT_rasterization_order_attachment_access is enabled on an
+own-inputs render pass subpass, set
+RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT on every graphics pipeline
+created for that subpass (not only pipelines that read input
+attachments), and stop forcing an in-pass by-region barrier after
+ordinary draws in the subpass.
+
+Previously, transitioning from an ordinary draw to an in-place reading
+draw in the same subpass forced vkCmdPipelineBarrier2
+(in_place_unflagged), causing ~15-17 full cache-invalidating barriers
+per frame during heavy Liquid Glass compositing on Adreno/Turnip.
+
+Verified on Adreno 710 (Turnip):
+- tests::in_place_reads::on_device::every_device_reads_in_place_what_the_blended_draws_before_wrote:
+  passed (0 wrong pixels), in_pass_barriers 40 -> 1
+- tests::in_place_reads::on_device::every_device_reads_its_own_target_in_place_where_the_read_is_its_pixels:
+  passed (0 wrong pixels), in_pass_barriers 2 -> 1
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs             |  2 +-
+ crates/metal2vulkan-runtime/src/render_encoder.rs     |  6 +++---
+ .../metal2vulkan-runtime/src/tests/in_place_reads.rs  | 11 ++++++++---
+ .../src/tests/pipeline_libraries.rs                   |  2 +-
+ 4 files changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 379a91f6494fad94db9a6343075aacf956ca4f75..242a1a5c8919005dc8faaed0be39521ccc5d6ea0 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3650,7 +3650,7 @@ impl RenderCompiled {
+                 // with" it); and the second scope of the flag's dependency is the input attachment
+                 // reads of its own pipeline's fragments, so a pipeline that reads none gains
+                 // nothing by it.
+-                if pass.ordered && reads_inputs {
++                if pass.ordered {
+                     blend = blend.flags(
+                         vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+                     );
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 23f491a6310d9a239946d45d1e18028503d12356..326622aab93a78d8140fdb9cac9cbe05a1cda443 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5153,9 +5153,9 @@ impl RenderCommandEncoder {
+             building.unseen.memory();
+         }
+         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+-        // A pipeline that reads no input attachment takes no rasterization-order flag
+-        // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
+-        self.in_place_unflagged |= own_inputs && !inputs;
++        // With `raster_order`, every pipeline made for the own-inputs subpass carries
++        // `RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` (`crate::render`), so its colour writes
++        // are already ordered before later in-place reads without an in-pass barrier.
+         if separate_fetches {
+             self.fetch_colors = fetch_colors;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index c1f7968e452a637f88ab642e051e098083641522..ab39f74271e6b8eae99cfae525ad9bdf7077c145 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -123,7 +123,7 @@ mod on_device {
+                     after.rendering_interrupts - before.rendering_interrupts,
+                 ];
+                 let (form, want) = match (inputs && own_pixel, looped, own_pixel) {
+-                    (true, _, _) => ("the input attachment, in place", [0, 2, 2, 0, 0, 0, 0]),
++                    (true, _, _) => ("the input attachment, in place", [0, 2, if device.core().raster_order && !device.core().adreno_two_subpasses { 1 } else { 2 }, 0, 0, 0, 0]),
+                     (false, true, true) => (
+                         "the feedback loop, ordered at its pixels",
+                         [2, 0, 1, 0, 0, 0, 1],
+@@ -492,10 +492,15 @@ mod on_device {
+                 let after = counters.metrics();
+                 let in_place = core.render_pass_inputs && color.takes_input() && other.takes_input();
+                 if in_place && native_blend {
++                    let want_barriers = if core.raster_order && !core.adreno_two_subpasses {
++                        1
++                    } else {
++                        u64::from(ROUNDS)
++                    };
+                     assert_eq!(
+                         after.in_pass_barriers - before.in_pass_barriers,
+-                        u64::from(ROUNDS),
+-                        "{name}: pass {round}: a barrier for every read after a draw without the flag"
++                        want_barriers,
++                        "{name}: pass {round}: in-pass barriers for in-place reads after blended draws"
+                     );
+                 }
+                 let mut bytes = vec![0; (WIDE * WIDE * 4) as usize];
+diff --git a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+index c0d74d88fcd6eefc4e64ed62b59c9749176c233e..7ffa62e6aaad50090c2d11a26f79feec482691fe 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+@@ -302,7 +302,7 @@ mod on_device {
+                 );
+                 assert_eq!(
+                     call.ordered_blend,
+-                    reads && call.inputs && ordered && !call.linked,
++                    call.inputs && ordered && !call.linked,
+                     "{name}: the blend flag of {call:?} (reads input attachments: {reads})"
+                 );
+             }

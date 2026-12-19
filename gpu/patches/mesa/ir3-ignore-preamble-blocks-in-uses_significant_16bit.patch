@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 15:10:38 +0100
+Subject: [PATCH] ir3: ignore preamble blocks in uses_significant_16bit_alu()
+
+Preamble blocks run once per subgroup and are typically dominated by 32-bit pointer and address calculations, which diluted the FP16-to-FP32 ALU ratio of FP16 fragment shaders and wrongly disabled double_threadsize. Skip preamble blocks when tallying 16-bit vs 32-bit ALU operations.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/ir3/ir3.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 95a4658dbbfff1e27b8e0a609aee11b7c6f128f0..d555ca406612d70f8b6e9f988591c51ed8712a0d 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -110,7 +110,15 @@ uses_significant_16bit_alu(struct ir3_shader_variant *v)
+ {
+    uint32_t full = 0, half = 0;
+ 
++   struct ir3_block *after_preamble = ir3_after_preamble(v->ir);
++   struct ir3_block *start_block = ir3_start_block(v->ir);
++   bool in_preamble = (after_preamble != start_block);
++
+    foreach_block (block, &v->ir->block_list) {
++      if (block == after_preamble)
++         in_preamble = false;
++      if (in_preamble)
++         continue;
+       foreach_instr (instr, &block->instr_list) {
+          /* Consider only ALU and EFU opcodes, not tex/buffer or most importantly meta ,*/
+          if (opc_cat(instr->opc) <= 4) {

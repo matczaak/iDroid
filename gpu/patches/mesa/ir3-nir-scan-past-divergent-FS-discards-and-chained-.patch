@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 15:10:38 +0100
+Subject: [PATCH] ir3/nir: scan past divergent FS discards and chained 64-bit
+ offsets
+
+In ir3_nir_mark_speculatable_global_loads(), loop up to depth 4 in decompose_global_load_addr() to peel chained 64-bit iadd+carry constant offsets back to their root base pointer. In fragment shaders, allow the Phase 1 convex-hull scan to walk past divergent demote_if/terminate_if and ifs with divergent conditions (helper invocations continue executing post-discard top-level loads from the same uniform buffer), while still conservatively stopping at jumps and uniform discard guards.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/ir3/ir3_nir_opt_preamble.c | 121 ++++++++++++++---------
+ 1 file changed, 72 insertions(+), 49 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 2d7b4fbdfda5cbe80a6cb42e81583e6fdaa76fa0..7353740f6a8d37d2e52594b505ebb87fad2c0e6c 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -401,37 +401,47 @@ decompose_global_load_addr(nir_intrinsic_instr *intr,
+    uint64_t off = 0;
+    struct global_addr_base base = { lo, lo_c, hi, hi_c };
+ 
+-   if (nir_def_instr(lo)->type == nir_instr_type_alu &&
+-       nir_def_instr(hi)->type == nir_instr_type_alu) {
++   for (unsigned depth = 0; depth < 4; depth++) {
++      if (nir_def_instr(lo)->type != nir_instr_type_alu ||
++          nir_def_instr(hi)->type != nir_instr_type_alu)
++         break;
+       nir_alu_instr *lo_alu = nir_instr_as_alu(nir_def_instr(lo));
+       nir_alu_instr *hi_alu = nir_instr_as_alu(nir_def_instr(hi));
+-      if (lo_alu->op == nir_op_iadd && hi_alu->op == nir_op_iadd) {
+-         for (unsigned i = 0; i < 2; i++) {
+-            uint32_t k = 0;
+-            if (!src_comp_is_const_u32(&lo_alu->src[i], lo_c, &k))
+-               continue;
+-            nir_def *blo = lo_alu->src[1 - i].src.ssa;
+-            unsigned blo_c = lo_alu->src[1 - i].swizzle[lo_c];
+-            resolve_scalar(&blo, &blo_c);
+-            for (unsigned j = 0; j < 2; j++) {
+-               if (is_carry_of(hi_alu->src[j].src.ssa, hi_alu->src[j].swizzle[hi_c],
+-                               lo, lo_c, blo, blo_c, k)) {
+-                  nir_def *bhi = hi_alu->src[1 - j].src.ssa;
+-                  unsigned bhi_c = hi_alu->src[1 - j].swizzle[hi_c];
+-                  resolve_scalar(&bhi, &bhi_c);
+-                  base.lo = blo;
+-                  base.lo_comp = blo_c;
+-                  base.hi = bhi;
+-                  base.hi_comp = bhi_c;
+-                  off = (uint64_t)k;
+-                  goto matched;
+-               }
++      if (lo_alu->op != nir_op_iadd || hi_alu->op != nir_op_iadd)
++         break;
++      bool peeled = false;
++      for (unsigned i = 0; i < 2 && !peeled; i++) {
++         uint32_t k = 0;
++         if (!src_comp_is_const_u32(&lo_alu->src[i], lo_c, &k))
++            continue;
++         nir_def *blo = lo_alu->src[1 - i].src.ssa;
++         unsigned blo_c = lo_alu->src[1 - i].swizzle[lo_c];
++         resolve_scalar(&blo, &blo_c);
++         for (unsigned j = 0; j < 2; j++) {
++            if (is_carry_of(hi_alu->src[j].src.ssa, hi_alu->src[j].swizzle[hi_c],
++                            lo, lo_c, blo, blo_c, k)) {
++               nir_def *bhi = hi_alu->src[1 - j].src.ssa;
++               unsigned bhi_c = hi_alu->src[1 - j].swizzle[hi_c];
++               resolve_scalar(&bhi, &bhi_c);
++               if (off + (uint64_t)k < off)
++                  return false;
++               off += (uint64_t)k;
++               lo = blo;
++               lo_c = blo_c;
++               hi = bhi;
++               hi_c = bhi_c;
++               base.lo = blo;
++               base.lo_comp = blo_c;
++               base.hi = bhi;
++               base.hi_comp = bhi_c;
++               peeled = true;
++               break;
+             }
+          }
+       }
++      if (!peeled)
++         break;
+    }
+-
+-matched:
+    if (extra < 0 && (uint64_t)(-extra) > off)
+       return false;
+    off = (uint64_t)((int64_t)off + extra);
+@@ -446,7 +456,27 @@ matched:
+ }
+ 
+ static bool
+-cf_node_may_terminate(nir_cf_node *node)
++intrinsic_terminates_all_lanes(nir_intrinsic_instr *intr, bool is_fs)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_demote_if:
++   case nir_intrinsic_terminate_if:
++      /* In fragment shaders, a divergent discard only demotes individual
++       * pixels; helper invocations keep executing post-discard top-level
++       * loads from the same uniform buffer. Uniform discard guards still
++       * conservatively stop the hull scan.
++       */
++      return !(is_fs && nir_src_is_divergent(&intr->src[0]));
++   case nir_intrinsic_terminate:
++   case nir_intrinsic_demote:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++cf_node_may_terminate(nir_cf_node *node, bool is_fs, bool in_div_if)
+ {
+    switch (node->type) {
+    case nir_cf_node_block: {
+@@ -454,28 +484,25 @@ cf_node_may_terminate(nir_cf_node *node)
+       nir_foreach_instr (instr, blk) {
+          if (instr->type == nir_instr_type_jump)
+             return true;
+-         if (instr->type == nir_instr_type_intrinsic) {
+-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+-            case nir_intrinsic_terminate:
+-            case nir_intrinsic_terminate_if:
+-            case nir_intrinsic_demote:
+-            case nir_intrinsic_demote_if:
+-               return true;
+-            default:
+-               break;
+-            }
+-         }
++         if (instr->type == nir_instr_type_intrinsic && !in_div_if &&
++             intrinsic_terminates_all_lanes(nir_instr_as_intrinsic(instr), is_fs))
++            return true;
+       }
+       return false;
+    }
+    case nir_cf_node_if: {
+       nir_if *nif = nir_cf_node_as_if(node);
++      /* In a fragment shader, a discard/demote inside a divergent if only
++       * kills individual lanes; helper invocations continue running post-if
++       * top-level loads from the same uniform buffer. Jumps still stop.
++       */
++      bool child_div = in_div_if || (is_fs && nir_src_is_divergent(&nif->condition));
+       foreach_list_typed (nir_cf_node, child, node, &nif->then_list) {
+-         if (cf_node_may_terminate(child))
++         if (cf_node_may_terminate(child, is_fs, child_div))
+             return true;
+       }
+       foreach_list_typed (nir_cf_node, child, node, &nif->else_list) {
+-         if (cf_node_may_terminate(child))
++         if (cf_node_may_terminate(child, is_fs, child_div))
+             return true;
+       }
+       return false;
+@@ -496,13 +523,17 @@ cf_node_may_terminate(nir_cf_node *node)
+ static void
+ ir3_nir_mark_speculatable_global_loads(nir_shader *nir)
+ {
++   bool is_fs = (nir->info.stage == MESA_SHADER_FRAGMENT);
++   if (is_fs)
++      nir_divergence_analysis(nir);
++
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    struct global_addr_range ranges[32];
+    unsigned num_ranges = 0;
+ 
+    foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+       if (node->type != nir_cf_node_block) {
+-         if (cf_node_may_terminate(node))
++         if (cf_node_may_terminate(node, is_fs, false))
+             break;
+          continue;
+       }
+@@ -516,18 +547,10 @@ ir3_nir_mark_speculatable_global_loads(nir_shader *nir)
+          if (instr->type != nir_instr_type_intrinsic)
+             continue;
+          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-         switch (intr->intrinsic) {
+-         case nir_intrinsic_terminate:
+-         case nir_intrinsic_terminate_if:
+-         case nir_intrinsic_demote:
+-         case nir_intrinsic_demote_if:
++         if (intrinsic_terminates_all_lanes(intr, is_fs)) {
+             stop = true;
+             break;
+-         default:
+-            break;
+          }
+-         if (stop)
+-            break;
+ 
+          struct global_addr_base base;
+          uint64_t off, bytes;

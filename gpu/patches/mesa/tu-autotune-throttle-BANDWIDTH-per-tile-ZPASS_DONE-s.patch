@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 13:24:57 +0100
+Subject: [PATCH] tu/autotune: throttle BANDWIDTH per-tile ZPASS_DONE sampling
+ once warm
+
+Emitting two CP_EVENT_WRITE7(ZPASS_DONE) events per tile on every GMEM render pass adds substantial command-stream and hardware-event overhead (over 100 events per 812x1804 pass). Once the exponential moving average has warmed up (8 samples), re-sample every 32nd pass to keep the estimate fresh while eliminating ~95% of autotune buffer allocations and ZPASS_DONE events.
+
+Upstream-Status: Pending
+
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/vulkan/tu_autotune.cc | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 19bb8fedf7ada638f61d801f63056e3194901589..d92d1f3a3b3fda1b456e4c5daefcb7e4e86aacc9 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1042,6 +1042,7 @@ struct tu_autotune::rp_history {
+    struct bandwidth_algo {
+     private:
+       exponential_average<uint32_t> mean_samples_passed;
++      std::atomic<uint32_t> sample_seq { 0 };
+ 
+     public:
+       void update(uint32_t samples)
+@@ -1049,6 +1050,15 @@ struct tu_autotune::rp_history {
+          mean_samples_passed.add(samples);
+       }
+ 
++      /* Avoid allocating autotune GPU buffers and emitting per-tile ZPASS_DONE
++       * events on every single submission once the sample estimate is warm.
++       */
++      bool needs_sample()
++      {
++         uint32_t seq = sample_seq.fetch_add(1, std::memory_order_relaxed);
++         return seq < 8 || (seq & 31) == 0 || mean_samples_passed.empty();
++      }
++
+       render_mode get_optimal_mode(rp_history &history,
+                                    const struct tu_cmd_state *cmd_state,
+                                    const struct tu_render_pass *pass,
+@@ -1964,7 +1974,12 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
+-   *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
++   bool need_metrics = true;
++   if (config.is_enabled(algorithm::BANDWIDTH) && !config.test(mod_flag::PREEMPT_OPTIMIZE)) {
++      need_metrics = history.bandwidth.needs_sample();
++   }
++   if (need_metrics)
++      *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
+ 
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger

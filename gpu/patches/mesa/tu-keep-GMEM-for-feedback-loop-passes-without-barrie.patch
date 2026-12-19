@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 10:17:30 +0100
+Subject: [PATCH] tu: keep GMEM for feedback-loop passes without barrier or
+ clear
+
+VK_EXT_attachment_feedback_loop_layout only needs to force sysmem when
+an in-pass feedback-loop barrier, attachment clear, or multiple subpasses
+could leave GMEM and sysmem out of sync for sampled/storage image reads.
+Defer the fallback check to use_sysmem_rendering() so single-subpass
+feedback-loop passes without barriers or clears keep GMEM enabled.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/vulkan/tu_clear_blit.cc |  3 ++
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 69 ++++++++++++++-------------
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  8 ++++
+ 3 files changed, 48 insertions(+), 32 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 129ef9b4ba2c280a5f47f810508af6a98d4f7d23..541a5da81b874a090fdc090231ff9c08f4a11323 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5305,6 +5305,9 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   if (attachmentCount > 0 && rectCount > 0)
++      cmd->state.rp.has_clear_attachment = true;
++
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
+          continue;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index bae6029c11b9a6afd7b255beea01e99d23c63e21..f80ab80b1a8f67c9388e2f84c7d3ab6a652a2512 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1540,6 +1540,26 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
++   if (cmd->state.rp.has_feedback_loop) {
++      bool has_clear = cmd->state.rp.has_clear_attachment;
++      for (uint32_t i = 0; i < cmd->state.pass->attachment_count; i++) {
++         if (cmd->state.pass->attachments[i].clear_mask) {
++            has_clear = true;
++            break;
++         }
++      }
++      if (cmd->state.rp.has_feedback_loop_barrier ||
++          has_clear ||
++          cmd->state.pass->subpass_count > 1) {
++         perf_debug(
++            cmd->device,
++            "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
++         cmd->state.rp.force_render_mode_reason =
++            "VK_EXT_attachment_feedback_loop_layout with barrier, clear, or multiple subpasses";
++         return true;
++      }
++   }
++
+    const struct tu_vsc_config *vsc = tu_vsc_config(cmd, cmd->state.tiling);
+ 
+    /* XFB is incompatible with non-hw binning GMEM rendering, see use_hw_binning */
+@@ -5674,29 +5694,14 @@ tu_bind_fs(struct tu_cmd_buffer *cmd, struct tu_shader *fs)
+ static void
+ tu_pipeline_update_rp_state(struct tu_cmd_state *cmd_state)
+ {
+-   if (cmd_state->pipeline_disable_gmem &&
+-       !cmd_state->rp.disable_gmem) {
++   if (cmd_state->pipeline_disable_gmem) {
+       /* VK_EXT_attachment_feedback_loop_layout allows feedback loop to involve
+-       * not only input attachments but also sampled images or image resources.
+-       * But we cannot just patch gmem for image in the descriptors.
+-       *
+-       * At the moment, in context of DXVK, it is expected that only a few
+-       * drawcalls in a frame would use feedback loop and they would be wrapped
+-       * in their own renderpasses, so it should be ok to force sysmem.
+-       *
+-       * However, there are two further possible optimizations if need would
+-       * arise for other translation layer:
+-       * - Tiling could be enabled if we ensure that there is no barrier in
+-       *   the renderpass;
+-       * - Check that both pipeline and attachments agree that feedback loop
+-       *   is needed.
++       * sampled/storage images which read from sysmem rather than GMEM.
++       * Defer the sysmem fallback to use_sysmem_rendering() so GMEM stays
++       * enabled when the pass has no in-pass feedback-loop barrier, no clears,
++       * and a single subpass (sysmem already holds the pre-renderpass image).
+        */
+-      perf_debug(
+-         cmd->device,
+-         "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
+-      cmd_state->rp.disable_gmem = true;
+-      cmd_state->rp.force_render_mode_reason =
+-         "VK_EXT_attachment_feedback_loop_layout may involve textures";
++      cmd_state->rp.has_feedback_loop = true;
+    }
+ 
+    if (cmd_state->pipeline_sysmem_single_prim_mode &&
+@@ -6433,6 +6438,9 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
+    dst->shared_viewport |= src->shared_viewport;
+    dst->read_only_input_attachments |= src->read_only_input_attachments;
+    dst->input_attachment_read_barrier |= src->input_attachment_read_barrier;
++   dst->has_feedback_loop |= src->has_feedback_loop;
++   dst->has_feedback_loop_barrier |= src->has_feedback_loop_barrier;
++   dst->has_clear_attachment |= src->has_clear_attachment;
+ 
+    dst->drawcall_bandwidth_per_sample_sum +=
+       src->drawcall_bandwidth_per_sample_sum;
+@@ -8908,17 +8916,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+-      if (cmd->vk.dynamic_graphics_state.feedback_loops &&
+-          !cmd->state.rp.disable_gmem) {
+-         perf_debug(
+-            cmd->device,
+-            "Disabling gmem due to VK_EXT_attachment_feedback_loop_layout");
+-         cmd->state.rp.disable_gmem = true;
+-         cmd->state.rp.force_render_mode_reason =
+-            "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE";
+-      }
++   if (cmd->vk.dynamic_graphics_state.feedback_loops) {
++      cmd->state.rp.has_feedback_loop = true;
+    }
+ 
+    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+@@ -10723,6 +10722,10 @@ tu_barrier(struct tu_cmd_buffer *cmd,
+    for (uint32_t dep_idx = 0; dep_idx < dep_count; dep_idx++) {
+       const VkDependencyInfo *dep_info = &dep_infos[dep_idx];
+ 
++      if (cmd->state.pass &&
++          (dep_info->dependencyFlags & VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT))
++         cmd->state.rp.has_feedback_loop_barrier = true;
++
+       for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
+          const VkMemoryBarrier2 *barrier = &dep_info->pMemoryBarriers[i];
+          VkPipelineStageFlags2 sanitized_src_stage =
+@@ -10907,6 +10910,8 @@ tu_barrier(struct tu_cmd_buffer *cmd,
+ 
+    if (cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM))
+       cmd->state.rp.input_attachment_read_barrier = true;
++   if (cmd->state.pass && (dst_flags & ~TU_ACCESS_UCHE_READ_GMEM))
++      cmd->state.rp.has_feedback_loop_barrier = true;
+ 
+    TU_CALLX(cmd->device, tu_flush_for_access)(cmd->device, cache, src_flags,
+                                               dst_flags);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 521ef52cbeef3eacab74bdc4eda0df4657f760ba..b2d25555a73d109ca8cfd9f63dc79849c68e6a31 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -354,6 +354,14 @@ struct tu_render_pass_state
+     */
+    bool input_attachment_read_barrier;
+ 
++   /* Track VK_EXT_attachment_feedback_loop_layout usage so GMEM only needs to
++    * be disabled when an in-pass barrier, clear, or multiple subpasses could
++    * leave GMEM and sysmem out of sync for sampled/storage image reads.
++    */
++   bool has_feedback_loop;
++   bool has_feedback_loop_barrier;
++   bool has_clear_attachment;
++
+    /* Track whether any FS have used dynamic rendering with read-only input
+     * attachments.
+     */

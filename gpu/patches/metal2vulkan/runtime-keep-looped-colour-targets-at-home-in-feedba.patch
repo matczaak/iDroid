@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 12:04:12 +0100
+Subject: [PATCH] runtime: keep looped colour targets at home in feedback-loop
+ layout
+
+When VK_EXT_attachment_feedback_loop_layout is enabled, place non-storage colour render targets at home in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (matching second_plane()) and avoid emitting redundant feedback-loop layout moves in attachment_reads() when the pass does not clear the image.
+
+Upstream-Status: Pending
+
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 12 ++++++++++--
+ crates/metal2vulkan-runtime/src/texture.rs        | 11 +++++++++++
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index c69cacea7f51b4dd41dad705056d1baf08bcca4c..e78f4472bf644f8280a1df25ce65958962793805 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5939,7 +5939,11 @@ impl RenderCommandEncoder {
+             found.looped = true;
+             // A fragment function's slot, as one that reaches the attachment is.
+             found.beyond |= reaches && !(regions && draws.own_pixel.binary_search(&slot).is_ok());
+-            if !moved {
++            let already_looped = target.layout
++                == vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
++                && a.home == vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
++                && !self.pass.clears(a.image);
++            if !moved && !already_looped {
+                 found.moves.push(Move {
+                     moved: Moved {
+                         hazard,
+@@ -6052,7 +6056,11 @@ impl RenderCommandEncoder {
+             found.beyond |= !regions;
+             let moved = (self.moved.iter()).any(|m| m.hazard == hazard)
+                 || (found.moves.iter()).any(|m| m.moved.hazard == hazard);
+-            if !moved {
++            let already_looped = target.layout
++                == vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
++                && a.home == vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
++                && !self.pass.clears(a.image);
++            if !moved && !already_looped {
+                 found.moves.push(Move {
+                     moved: Moved {
+                         hazard,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d60743504ace432ad32147670159ec458ded5a0b..e74fe9a1370940434480255dadc8df3adb8ae03c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4486,6 +4486,17 @@ fn planned(
+         image_usage |= input;
+         plan.home = vk::ImageLayout::GENERAL;
+     }
++    // With VK_EXT_attachment_feedback_loop_layout, keep non-storage colour
++    // render targets that may be read in their own pass at home in
++    // ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (like second_plane()), avoiding
++    // ending and restarting every pass that reads them back.
++    if looped
++        && !image_usage.contains(vk::ImageUsageFlags::STORAGE)
++        && plan.aspects == vk::ImageAspectFlags::COLOR
++        && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++    {
++        plan.home = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++    }
+     // Under unified image layouts every image is at home in the general layout (`Core::home`).
+     plan.home = core.home(plan.home);
+     let properties = properties.ok_or_else(|| gap(TextureFormatCause::ImageQuery))?;

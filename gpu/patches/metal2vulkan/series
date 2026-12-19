@@ -96,3 +96,8 @@ Runtime-keep-split-fetches-in-pass-across-disjoint-d.patch
 Runtime-honour-scissor-bounds-for-final-scratch-disc.patch
 Runtime-restart-when-a-fetch-adds-a-colour-attachmen.patch
 Runtime-run-a-submitted-handler-once-a-command-buffe.patch
+runtime-set-rasterization-order-flag-on-all-own-inpu.patch
+runtime-skip-first-in-place-read-barrier-under-raste.patch
+runtime-skip-restoring-copy-for-linear-host-imports-.patch
+runtime-keep-looped-colour-targets-at-home-in-feedba.patch
+arith-divide-skip-range-scaling-wrapper-for-in-range.patch

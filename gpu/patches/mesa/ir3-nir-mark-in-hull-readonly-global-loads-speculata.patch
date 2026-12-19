@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 14:13:55 +0100
+Subject: [PATCH] ir3/nir: mark in-hull readonly global loads speculatable for
+ preamble
+
+When a shader unconditionally loads a 64-bit base pointer at offsets covering [min_off, max_end] (bounded to 64 KiB), any readonly+reorderable load_global/load_global_offset within [min_off, max_end] cannot fault and can be marked ACCESS_CAN_SPECULATE so nir_opt_preamble hoists uniform BDA/PhysicalStorageBuffer loads and dependent uniform ALU/SFU out of divergent branches.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/ir3/ir3_nir_opt_preamble.c | 320 +++++++++++++++++++++++
+ 1 file changed, 320 insertions(+)
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 8e356db3476a7ef74b024ef79001aecfde2ae553..2d7b4fbdfda5cbe80a6cb42e81583e6fdaa76fa0 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -278,6 +278,324 @@ avoid_instr(const nir_instr *instr, const void *data)
+    return intrin->intrinsic == nir_intrinsic_bindless_resource_ir3;
+ }
+ 
++
++struct global_addr_base {
++   nir_def *lo;
++   unsigned lo_comp;
++   nir_def *hi;
++   unsigned hi_comp;
++};
++
++struct global_addr_range {
++   struct global_addr_base base;
++   uint64_t min_off;
++   uint64_t max_end;
++};
++
++static void
++resolve_scalar(nir_def **def, unsigned *comp)
++{
++   for (unsigned depth = 0; depth < 8; depth++) {
++      nir_instr *instr = nir_def_instr(*def);
++      if (instr->type != nir_instr_type_alu)
++         break;
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op == nir_op_mov) {
++         *comp = alu->src[0].swizzle[*comp];
++         *def = alu->src[0].src.ssa;
++      } else if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
++                 alu->op == nir_op_vec4) {
++         unsigned s = *comp;
++         if (s >= nir_op_infos[alu->op].num_inputs)
++            break;
++         *comp = alu->src[s].swizzle[0];
++         *def = alu->src[s].src.ssa;
++      } else {
++         break;
++      }
++   }
++}
++
++static bool
++src_comp_is_const_u32(const nir_alu_src *src, unsigned comp, uint32_t *out)
++{
++   nir_def *d = src->src.ssa;
++   unsigned c = src->swizzle[comp];
++   resolve_scalar(&d, &c);
++   if (nir_def_instr(d)->type != nir_instr_type_load_const || d->bit_size != 32)
++      return false;
++   nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(d));
++   *out = lc->value[c].u32;
++   return true;
++}
++
++static bool
++is_carry_of(nir_def *def, unsigned comp,
++            nir_def *lo_def, unsigned lo_comp,
++            nir_def *base_lo, unsigned base_lo_comp, uint32_t cval)
++{
++   resolve_scalar(&def, &comp);
++   if (nir_def_instr(def)->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
++   if (alu->op == nir_op_b2i32) {
++      nir_def *cd = alu->src[0].src.ssa;
++      unsigned cc = alu->src[0].swizzle[comp];
++      resolve_scalar(&cd, &cc);
++      if (nir_def_instr(cd)->type != nir_instr_type_alu)
++         return false;
++      nir_alu_instr *ult = nir_instr_as_alu(nir_def_instr(cd));
++      if (ult->op != nir_op_ult)
++         return false;
++      nir_def *lhs = ult->src[0].src.ssa;
++      unsigned lhsc = ult->src[0].swizzle[cc];
++      resolve_scalar(&lhs, &lhsc);
++      if (lhs != lo_def || lhsc != lo_comp)
++         return false;
++      nir_def *rhs = ult->src[1].src.ssa;
++      unsigned rhsc = ult->src[1].swizzle[cc];
++      resolve_scalar(&rhs, &rhsc);
++      if (rhs == base_lo && rhsc == base_lo_comp)
++         return true;
++      uint32_t k = 0;
++      if (src_comp_is_const_u32(&ult->src[1], cc, &k) && k == cval)
++         return true;
++   }
++   return false;
++}
++
++static bool
++decompose_global_load_addr(nir_intrinsic_instr *intr,
++                           struct global_addr_base *out_base,
++                           uint64_t *out_off, uint64_t *out_bytes)
++{
++   if (intr->intrinsic != nir_intrinsic_load_global_offset &&
++       intr->intrinsic != nir_intrinsic_load_global)
++      return false;
++
++   int64_t extra = 0;
++   if (intr->intrinsic == nir_intrinsic_load_global_offset) {
++      if (!nir_src_is_const(intr->src[1]))
++         return false;
++      uint64_t s1 = nir_src_as_uint(intr->src[1]);
++      extra = (int64_t)(s1 << nir_intrinsic_offset_shift(intr)) +
++              (int64_t)nir_intrinsic_base(intr);
++   }
++
++   nir_def *addr = intr->src[0].ssa;
++   if (addr->bit_size != 64 || addr->num_components != 1)
++      return false;
++   if (nir_def_instr(addr)->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *pack = nir_instr_as_alu(nir_def_instr(addr));
++   if (pack->op != nir_op_pack_64_2x32_split)
++      return false;
++
++   nir_def *lo = pack->src[0].src.ssa;
++   unsigned lo_c = pack->src[0].swizzle[0];
++   nir_def *hi = pack->src[1].src.ssa;
++   unsigned hi_c = pack->src[1].swizzle[0];
++   resolve_scalar(&lo, &lo_c);
++   resolve_scalar(&hi, &hi_c);
++
++   uint64_t off = 0;
++   struct global_addr_base base = { lo, lo_c, hi, hi_c };
++
++   if (nir_def_instr(lo)->type == nir_instr_type_alu &&
++       nir_def_instr(hi)->type == nir_instr_type_alu) {
++      nir_alu_instr *lo_alu = nir_instr_as_alu(nir_def_instr(lo));
++      nir_alu_instr *hi_alu = nir_instr_as_alu(nir_def_instr(hi));
++      if (lo_alu->op == nir_op_iadd && hi_alu->op == nir_op_iadd) {
++         for (unsigned i = 0; i < 2; i++) {
++            uint32_t k = 0;
++            if (!src_comp_is_const_u32(&lo_alu->src[i], lo_c, &k))
++               continue;
++            nir_def *blo = lo_alu->src[1 - i].src.ssa;
++            unsigned blo_c = lo_alu->src[1 - i].swizzle[lo_c];
++            resolve_scalar(&blo, &blo_c);
++            for (unsigned j = 0; j < 2; j++) {
++               if (is_carry_of(hi_alu->src[j].src.ssa, hi_alu->src[j].swizzle[hi_c],
++                               lo, lo_c, blo, blo_c, k)) {
++                  nir_def *bhi = hi_alu->src[1 - j].src.ssa;
++                  unsigned bhi_c = hi_alu->src[1 - j].swizzle[hi_c];
++                  resolve_scalar(&bhi, &bhi_c);
++                  base.lo = blo;
++                  base.lo_comp = blo_c;
++                  base.hi = bhi;
++                  base.hi_comp = bhi_c;
++                  off = (uint64_t)k;
++                  goto matched;
++               }
++            }
++         }
++      }
++   }
++
++matched:
++   if (extra < 0 && (uint64_t)(-extra) > off)
++      return false;
++   off = (uint64_t)((int64_t)off + extra);
++   uint64_t bytes = (uint64_t)intr->def.num_components * (intr->def.bit_size / 8);
++   if (bytes == 0 || off + bytes < off)
++      return false;
++
++   *out_base = base;
++   *out_off = off;
++   *out_bytes = bytes;
++   return true;
++}
++
++static bool
++cf_node_may_terminate(nir_cf_node *node)
++{
++   switch (node->type) {
++   case nir_cf_node_block: {
++      nir_block *blk = nir_cf_node_as_block(node);
++      nir_foreach_instr (instr, blk) {
++         if (instr->type == nir_instr_type_jump)
++            return true;
++         if (instr->type == nir_instr_type_intrinsic) {
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_terminate:
++            case nir_intrinsic_terminate_if:
++            case nir_intrinsic_demote:
++            case nir_intrinsic_demote_if:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++      return false;
++   }
++   case nir_cf_node_if: {
++      nir_if *nif = nir_cf_node_as_if(node);
++      foreach_list_typed (nir_cf_node, child, node, &nif->then_list) {
++         if (cf_node_may_terminate(child))
++            return true;
++      }
++      foreach_list_typed (nir_cf_node, child, node, &nif->else_list) {
++         if (cf_node_may_terminate(child))
++            return true;
++      }
++      return false;
++   }
++   case nir_cf_node_loop:
++      return true;
++   default:
++      return true;
++   }
++}
++
++/* Mark read-only reorderable global loads whose [off, off + bytes) lies
++ * strictly inside the convex hull [min_off, max_end) of unconditionally
++ * executed loads from the same 64-bit base pointer as ACCESS_CAN_SPECULATE,
++ * allowing nir_opt_preamble to hoist uniform constant-buffer loads out of
++ * divergent branches.
++ */
++static void
++ir3_nir_mark_speculatable_global_loads(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   struct global_addr_range ranges[32];
++   unsigned num_ranges = 0;
++
++   foreach_list_typed (nir_cf_node, node, node, &impl->body) {
++      if (node->type != nir_cf_node_block) {
++         if (cf_node_may_terminate(node))
++            break;
++         continue;
++      }
++      nir_block *blk = nir_cf_node_as_block(node);
++      bool stop = false;
++      nir_foreach_instr (instr, blk) {
++         if (instr->type == nir_instr_type_jump) {
++            stop = true;
++            break;
++         }
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_terminate:
++         case nir_intrinsic_terminate_if:
++         case nir_intrinsic_demote:
++         case nir_intrinsic_demote_if:
++            stop = true;
++            break;
++         default:
++            break;
++         }
++         if (stop)
++            break;
++
++         struct global_addr_base base;
++         uint64_t off, bytes;
++         if (!decompose_global_load_addr(intr, &base, &off, &bytes))
++            continue;
++         uint64_t end = off + bytes;
++         unsigned idx = 0;
++         for (; idx < num_ranges; idx++) {
++            if (ranges[idx].base.lo == base.lo &&
++                ranges[idx].base.lo_comp == base.lo_comp &&
++                ranges[idx].base.hi == base.hi &&
++                ranges[idx].base.hi_comp == base.hi_comp) {
++               ranges[idx].min_off = MIN2(ranges[idx].min_off, off);
++               ranges[idx].max_end = MAX2(ranges[idx].max_end, end);
++               break;
++            }
++         }
++         if (idx == num_ranges && num_ranges < ARRAY_SIZE(ranges)) {
++            ranges[num_ranges++] = (struct global_addr_range){
++               .base = base,
++               .min_off = off,
++               .max_end = end,
++            };
++         }
++      }
++      if (stop)
++         break;
++   }
++
++   if (num_ranges == 0)
++      return;
++
++   nir_foreach_block (blk, impl) {
++      nir_foreach_instr (instr, blk) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_global_offset &&
++             intr->intrinsic != nir_intrinsic_load_global)
++            continue;
++         enum gl_access_qualifier access = nir_intrinsic_access(intr);
++         if ((access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) !=
++             (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
++            continue;
++         if (access & ACCESS_CAN_SPECULATE)
++            continue;
++
++         struct global_addr_base base;
++         uint64_t off, bytes;
++         if (!decompose_global_load_addr(intr, &base, &off, &bytes))
++            continue;
++         uint64_t end = off + bytes;
++         for (unsigned idx = 0; idx < num_ranges; idx++) {
++            if (ranges[idx].base.lo == base.lo &&
++                ranges[idx].base.lo_comp == base.lo_comp &&
++                ranges[idx].base.hi == base.hi &&
++                ranges[idx].base.hi_comp == base.hi_comp) {
++               if (ranges[idx].max_end - ranges[idx].min_off <= 65536 &&
++                   off >= ranges[idx].min_off && end <= ranges[idx].max_end) {
++                  nir_intrinsic_set_access(intr, access | ACCESS_CAN_SPECULATE);
++               }
++               break;
++            }
++         }
++      }
++   }
++}
++
+ bool
+ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+ {
+@@ -307,6 +625,8 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+       .cb_data = v,
+    };
+ 
++   ir3_nir_mark_speculatable_global_loads(nir);
++
+    unsigned size = 0;
+    bool progress = nir_opt_preamble(nir, &options, &size);
+ 

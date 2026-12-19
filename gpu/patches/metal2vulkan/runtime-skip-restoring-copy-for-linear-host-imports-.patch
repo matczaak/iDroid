@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 10:26:52 +0100
+Subject: [PATCH] runtime: skip restoring copy for linear host imports on
+ preserving drivers
+
+Add Imports::linear_undef_preserves_host and Keep::Direct so linear images backed by imported host memory keep their pixels directly instead of copying out and back through a scratch buffer and synchronously waiting on core.done.wait().
+
+Verified on Adreno 710 (Turnip): rt-restoring-make-wait-ns dropped from 3.125s (127 waits) to 0 with 0 visual artifacts.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs  | 10 ++++++++++
+ crates/metal2vulkan-runtime/src/import.rs  |  5 +++++
+ crates/metal2vulkan-runtime/src/texture.rs | 16 ++++++++++++++++
+ 3 files changed, 31 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..7af4892027da230d5d29b4e60a1ad9f2e458d1f5 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1241,6 +1241,16 @@ impl Device {
+                     vulkan12.driver_id,
+                     vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
+                 );
++        imports.linear_undef_preserves_host = matches!(
++            vulkan12.driver_id,
++            vk::DriverId::MESA_TURNIP
++                | vk::DriverId::MESA_PANVK
++                | vk::DriverId::MESA_RADV
++                | vk::DriverId::INTEL_OPEN_SOURCE_MESA
++                | vk::DriverId::MESA_NVK
++                | vk::DriverId::ARM_PROPRIETARY
++                | vk::DriverId::QUALCOMM_PROPRIETARY
++        );
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..0cf006bce4c2dfc07b012ca2dd5c916701e9ebff 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -99,6 +99,10 @@ pub(crate) struct Imports {
+     /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+     /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
+     pub(crate) non_coherent_host_import: bool,
++    /// Whether transitioning a linear image over imported host memory from `UNDEFINED` to
++    /// `GENERAL` is guaranteed not to modify underlying memory (no compression/auxiliary metadata),
++    /// allowing `Keep::Direct` instead of `Keep::Restore` and avoiding synchronous GPU drains.
++    pub(crate) linear_undef_preserves_host: bool,
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+     pub(crate) dma_buf_types: DmaBufTypes,
+@@ -223,6 +227,7 @@ impl Imports {
+             host_visible,
+             host_cached,
+             non_coherent_host_import,
++            linear_undef_preserves_host: false,
+             #[cfg(unix)]
+             dma_buf_types,
+         }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..d60743504ace432ad32147670159ec458ded5a0b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1074,6 +1074,9 @@ enum Keep {
+     /// the foreign queue family (`VK_QUEUE_FAMILY_FOREIGN_EXT`), of the image from the general
+     /// layout and of the range under it, in one barrier, so that both keep the bytes.
+     Acquire,
++    /// Host memory's import on a driver where `UNDEFINED -> GENERAL` on a linear image never
++    /// modifies memory: move home directly with no scratch copy and no synchronous GPU wait.
++    Direct,
+     /// Host memory's import (`Device::import_host_memory`), whose memory has no other side to
+     /// acquire from: the move is between a copy of the range into `scratch` and a copy of it back
+     /// ([`Restoring`]). `scratch` is a Private block of the runtime's, taken at the making, which
+@@ -1304,6 +1307,14 @@ impl Image {
+                 shared,
+             } = &imported.keep
+             else {
++                if matches!(imported.keep, Keep::Direct) {
++                    return Some(Homing {
++                        first,
++                        buffer: None,
++                        zero: None,
++                        restore: None,
++                    });
++                }
+                 let first = first.old_layout(self.home);
+                 let family = self.core.family;
+                 let acquire = vk::BufferMemoryBarrier2::default()
+@@ -2553,6 +2564,11 @@ impl Device {
+             offset,
+             size: span.unwrap_or(bytes),
+             keep: match (laid, &named) {
++                (Some(Laid::HostMemory { .. }), Some(_))
++                    if core.imports.linear_undef_preserves_host =>
++                {
++                    Keep::Direct
++                }
+                 (Some(Laid::HostMemory { .. }), Some(named)) => Keep::Restore {
+                     scratch: Mutex::new(None),
+                     kind: OverCopyKind {

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sat, 19 Dec 2026 14:37:24 +0100
+Subject: [PATCH] tu/autotune: early-return GMEM when BANDWIDTH statically
+ favors GMEM
+
+When pass->sysmem_bandwidth_per_pixel * 10 > pass->gmem_bandwidth_per_pixel * 11,
+BANDWIDTH mode mathematically always selects GMEM regardless of sample count.
+Returning GMEM early skips rp_key hashing, history lookup, and per-tile
+ZPASS_DONE sampling overhead. Also avoid forcing GMEM on small (<5-draw)
+passes with feedback loops.
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ src/freedreno/vulkan/tu_autotune.cc | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 9244b11e43ba62655a0b76645586efcb4c76c2b0..eb59c542c802b40480031fe762b90dc3ccebc7ac 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1932,7 +1932,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          pass_pixel_count = (uint64_t)extent.width * extent.height *
+                             MAX2(pass->num_views, framebuffer->layers);
+       }
+-      if (pass_pixel_count >= 128 * 1024 &&
++      if (!rp_state->has_feedback_loop &&
++          pass_pixel_count >= 128 * 1024 &&
+           pass->sysmem_bandwidth_per_pixel > 0 &&
+           pass->gmem_bandwidth_per_pixel <= pass->sysmem_bandwidth_per_pixel)
+          return forced("Too few draws to tune (large clear/transient GMEM)", render_mode::GMEM);
+@@ -1953,6 +1954,12 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          early_return_reason = "TU_AUTOTUNE_FLAGS=big_gmem";
+          return render_mode::GMEM;
+       }
++      if (config.is_enabled(algorithm::BANDWIDTH) &&
++          (uint64_t)pass->sysmem_bandwidth_per_pixel * 10 >
++          (uint64_t)pass->gmem_bandwidth_per_pixel * 11) {
++         early_return_reason = "BANDWIDTH statically favors GMEM";
++         return render_mode::GMEM;
++      }
+       if (config.is_enabled(algorithm::PREFER_GMEM)) {
+          early_return_reason = "TU_AUTOTUNE_ALGO=prefer_gmem";
+          return render_mode::GMEM;
