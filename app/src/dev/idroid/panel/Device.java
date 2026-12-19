@@ -303,4 +303,41 @@ enum Device {
         }
         current = d;
     }
+
+    /**
+     * Reads the physical display corner radius on Android 12+ and converts it to logical iOS
+     * points for this {@code display}, or returns {@link PhoneDisplay#CORNER_DEFAULT} when unavailable.
+     */
+    static int detectCornerRadius(Context c, PhoneDisplay display) {
+        return detectCornerRadius(c, display, display);
+    }
+
+    static int detectCornerRadius(Context c, PhoneDisplay display, PhoneDisplay physical) {
+        PhoneDisplay target = display != null ? display : physical;
+        if (android.os.Build.VERSION.SDK_INT < 31 || target == null)
+            return PhoneDisplay.CORNER_DEFAULT;
+        android.hardware.display.DisplayManager dm =
+                c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display d = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        if (d == null) return PhoneDisplay.CORNER_DEFAULT;
+        android.view.RoundedCorner bl = d.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_LEFT);
+        android.view.RoundedCorner br = d.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_RIGHT);
+        int radiusPx = -1;
+        if (bl != null && br != null) radiusPx = Math.max(bl.getRadius(), br.getRadius());
+        else if (bl != null) radiusPx = bl.getRadius();
+        else if (br != null) radiusPx = br.getRadius();
+        return target.cornerRadiusPoints(radiusPx, physical);
+    }
+
+    /**
+     * Resolves the effective --corner-radius argument (0..62 pt), or
+     * {@link PhoneDisplay#CORNER_DEFAULT}.
+     */
+    static int resolveCornerRadius(Context c, android.content.SharedPreferences prefs,
+            PhoneDisplay display, PhoneDisplay physical) {
+        int pref = prefs.getInt(PhoneDisplay.CORNER_RADIUS, PhoneDisplay.CORNER_DEFAULT);
+        if (pref == PhoneDisplay.CORNER_AUTO) return detectCornerRadius(c, display, physical);
+        if (pref >= 0 && pref <= PhoneDisplay.CORNER_MAX) return pref;
+        return PhoneDisplay.CORNER_DEFAULT;
+    }
 }

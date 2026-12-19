@@ -65,6 +65,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-ar
   -framework UIKit -framework CoreMotion guest/panel/Motion.m -o "$O/idroid-sensors.dylib"
 codesign -f -s - "$O/idroid-sensors.dylib"
 
+# Phone display corner-radius adapter for --corner-radius.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-arc -Wall -Werror \
+  -dynamiclib -install_name /usr/libexec/idroid-corner-radius.dylib -framework Foundation \
+  guest/panel/CornerRadius.m -o "$O/idroid-corner-radius.dylib"
+codesign -f -s - "$O/idroid-corner-radius.dylib"
+
 # User-session input source for the Mac key bar.
 xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
   -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \

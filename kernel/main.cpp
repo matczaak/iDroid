@@ -61,7 +61,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--corner-radius PT] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -156,6 +156,12 @@ int main(int argc, char** argv) {
       const char* how = argv[++i];
       if (strcmp(how, "always") && strcmp(how, "activities")) usage();
       iokit::g_dynamic_island = true;
+    }
+    else if (!strcmp(argv[i], "--corner-radius") && i + 1 < argc) {
+      char* end = nullptr;
+      long r = strtol(argv[++i], &end, 10);
+      if (!end || *end != '\0' || r < 0 || r > 62) usage();
+      iokit::g_corner_radius = static_cast<int>(r);
     }
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
@@ -302,9 +308,14 @@ int main(int argc, char** argv) {
     const auto& phone = identity::get();
     const unsigned width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
     const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
-    char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
-             iokit::g_dynamic_island ? " island" : "");
+    char mode[64];
+    if (iokit::g_corner_radius >= 0) {
+      snprintf(mode, sizeof mode, "%ux%u@%u%s r=%d\n", width, height, identity::display_scale(),
+               iokit::g_dynamic_island ? " island" : "", iokit::g_corner_radius);
+    } else {
+      snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
+               iokit::g_dynamic_island ? " island" : "");
+    }
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');

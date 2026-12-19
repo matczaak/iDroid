@@ -1424,6 +1424,67 @@ public final class SettingsActivity extends Activity {
                 });
             });
             ui.footer(islandGroup, getString(R.string.settings_dynamic_island_detail));
+            int detectedCorner = Device.detectCornerRadius(this, display);
+            int cornerPref = prefs.getInt(PhoneDisplay.CORNER_RADIUS, PhoneDisplay.CORNER_DEFAULT);
+            boolean hasAutoCorner = detectedCorner >= 0;
+            String cornerLabel = getString(R.string.settings_corner_radius);
+            String cornerValue;
+            if (cornerPref == PhoneDisplay.CORNER_AUTO && hasAutoCorner) {
+                cornerValue = getString(R.string.settings_corner_radius_auto_pt, detectedCorner);
+            } else if (cornerPref >= 0) {
+                cornerValue = getString(R.string.settings_corner_radius_custom_pt, cornerPref);
+            } else {
+                cornerValue = getString(R.string.settings_corner_radius_default);
+            }
+            java.util.List<String> cornerLabels = new java.util.ArrayList<>();
+            java.util.List<Integer> cornerModes = new java.util.ArrayList<>();
+            cornerLabels.add(getString(R.string.settings_corner_radius_default));
+            cornerModes.add(PhoneDisplay.CORNER_DEFAULT);
+            if (hasAutoCorner) {
+                cornerLabels.add(getString(R.string.settings_corner_radius_auto_pt, detectedCorner));
+                cornerModes.add(PhoneDisplay.CORNER_AUTO);
+            }
+            cornerLabels.add(getString(R.string.settings_corner_radius_custom));
+            cornerModes.add(0);
+            int cornerNow = cornerPref == PhoneDisplay.CORNER_DEFAULT ? 0
+                    : (cornerPref == PhoneDisplay.CORNER_AUTO && hasAutoCorner ? 1 : cornerModes.size() - 1);
+            LinearLayout cornerGroup = group(null);
+            TextView cornerRowDetail = row(cornerGroup, cornerLabel, cornerValue, v -> {
+                String[] items = cornerLabels.toArray(new String[0]);
+                ui.choose(cornerLabel, items, cornerNow, which -> {
+                    if (which == cornerNow) return;
+                    int mode = cornerModes.get(which);
+                    if (mode >= 0) {
+                        int custom = prefs.getInt(PhoneDisplay.CORNER_RADIUS_CUSTOM,
+                                hasAutoCorner ? detectedCorner : 22);
+                        prefs.edit().putInt(PhoneDisplay.CORNER_RADIUS, custom).apply();
+                    } else {
+                        prefs.edit().putInt(PhoneDisplay.CORNER_RADIUS, mode).apply();
+                    }
+                    render();
+                });
+            });
+            if (cornerPref >= 0) {
+                android.widget.SeekBar cornerBar = new android.widget.SeekBar(this);
+                cornerBar.setMax(PhoneDisplay.CORNER_MAX);
+                cornerBar.setProgress(Math.min(PhoneDisplay.CORNER_MAX, cornerPref));
+                cornerBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                    @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                        if (!fromUser) return;
+                        cornerRowDetail.setText(getString(R.string.settings_corner_radius_custom_pt, progress));
+                        prefs.edit().putInt(PhoneDisplay.CORNER_RADIUS, progress)
+                                .putInt(PhoneDisplay.CORNER_RADIUS_CUSTOM, progress).apply();
+                    }
+                    @Override public void onStartTrackingTouch(android.widget.SeekBar bar) { }
+                    @Override public void onStopTrackingTouch(android.widget.SeekBar bar) { }
+                });
+                LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                cbp.leftMargin = cbp.rightMargin = dp(16);
+                cbp.bottomMargin = dp(12);
+                cornerGroup.addView(cornerBar, cbp);
+            }
+            ui.footer(cornerGroup, getString(R.string.settings_corner_radius_detail));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);

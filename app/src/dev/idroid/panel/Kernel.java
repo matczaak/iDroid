@@ -177,14 +177,15 @@ final class Kernel {
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
-        PhoneDisplay display = null, lighter = null;
+        PhoneDisplay baseDisplay = null, display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
             int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
-                display = Device.phoneDisplay(c, points, quality).effective(extra);
+                baseDisplay = Device.phoneDisplay(c, points, quality);
+                display = baseDisplay.effective(extra);
                 // Drawn on the CPU, every pixel is the processor's to draw and the link's to
                 // carry: the same layout at 2x has 4/9 of 3x's. --phone-display in
                 // ikernel.args still decides either.
@@ -268,6 +269,13 @@ final class Kernel {
             if (!"off".equals(islandMode) && islandOverride == null) {
                 cmd.add("--dynamic-island");
                 cmd.add(islandMode);
+            }
+            if (!extra.contains("--corner-radius")) {
+                int cornerRadius = Device.resolveCornerRadius(c, prefs, display, baseDisplay);
+                if (cornerRadius >= 0) {
+                    cmd.add("--corner-radius");
+                    cmd.add(String.valueOf(cornerRadius));
+                }
             }
         }
         if (cpuDisplay) {

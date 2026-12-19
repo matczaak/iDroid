@@ -5,6 +5,9 @@ package dev.idroid.panel;
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
     static final String PIXEL_PERFECT = "pixel-perfect";
+    static final String CORNER_RADIUS = "corner-radius";
+    static final String CORNER_RADIUS_CUSTOM = "corner-radius-custom";
+    static final int CORNER_DEFAULT = -1, CORNER_AUTO = -2, CORNER_MAX = 62;
     static final int AUTO = -1;
     // 360 pt at 3x is 1080 pixels wide: on the many 1080 x 2340 (19.5:9) phones, such as the
     // Galaxy A56, the tall-screen height below makes it exactly the panel's resolution, so iOS
@@ -146,4 +149,16 @@ final class PhoneDisplay {
         return AutoFit.FALLBACK;
     }
     String mode() { return width + "x" + height; }
+
+    /**
+     * Converts a physical screen corner radius in pixels to logical iOS points for this display.
+     * Falls back to {@code physical}'s short side when this instance was constructed from an
+     * explicit stock {@code --phone-display} spec without physical dimensions.
+     */
+    int cornerRadiusPoints(int radiusPx, PhoneDisplay physical) {
+        int side = shortSide > 0 ? shortSide : (physical == null ? 0 : physical.shortSide);
+        if (radiusPx < 0 || side <= 0) return CORNER_DEFAULT;
+        int pt = Math.round((float) radiusPx * points / side);
+        return Math.max(0, Math.min(CORNER_MAX, pt));
+    }
 }

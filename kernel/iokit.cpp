@@ -72,6 +72,7 @@ int g_glass_lead_us = -1;
 bool g_frame_pace = true;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
+int g_corner_radius = -1;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -1438,6 +1439,18 @@ void load() {
     set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
     // The radius in pixels, then the scale it is at.
     Value corner = u32(model->corner * scale);
+    corner.s += u32(scale).s;
+    set_prop(product->props, "display-corner-radius", std::move(corner));
+  }
+  if (product && identity::phone() && g_corner_radius >= 0) {
+    const unsigned scale = identity::display_scale();
+    auto u32 = [](uint32_t v) {
+      Value d;
+      d.t = Value::kData;
+      d.s.assign(reinterpret_cast<const char*>(&v), 4);
+      return d;
+    };
+    Value corner = u32(static_cast<uint32_t>(g_corner_radius) * scale);
     corner.s += u32(scale).s;
     set_prop(product->props, "display-corner-radius", std::move(corner));
   }

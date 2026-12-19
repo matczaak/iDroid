@@ -29,6 +29,8 @@ extern bool g_adaptive_phase;
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
 // so SpringBoard shows its own island in place of the notch.
 extern bool g_dynamic_island;
+// --corner-radius PT: override phone display corner radius in points (0..62); -1 keeps iOS default.
+extern int g_corner_radius;
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

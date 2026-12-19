@@ -92,6 +92,7 @@ public final class PhoneDisplayTest {
         if (!java.util.Arrays.equals(PhoneDisplay.WIDTHS, new int[] {320, 346, 360, 390, 406, 460, 520}))
             throw new AssertionError("PhoneDisplay.WIDTHS changed: change kernel/identity.cpp too");
         checkNativeRim();
+        checkCornerRadius();
         PhoneDisplay stock = new PhoneDisplay(390, 3);
         if (stock.effective(java.util.Collections.emptyList()) != null) throw new AssertionError();
         if (!stock.effective(java.util.Arrays.asList("--phone-display", stock.spec(),
@@ -143,5 +144,27 @@ public final class PhoneDisplayTest {
             throw new AssertionError("touches at the host rim reach the frame edge");
         if (PhoneDisplay.snapToHostRim(2613, 2712, 3, 2709, band) != 2613)
             throw new AssertionError("the band starts at the host edge with thin black bars");
+    }
+
+    private static void checkCornerRadius() {
+        PhoneDisplay panel390 = new PhoneDisplay(390, 3, false, 1080, 2400);
+        if (panel390.cornerRadiusPoints(60, panel390) != 22)
+            throw new AssertionError("60px on 1080px at 390pt");
+        PhoneDisplay panel406 = new PhoneDisplay(406, 2, false, 1080, 2400);
+        if (panel406.cornerRadiusPoints(60, panel406) != 23)
+            throw new AssertionError("60px on 1080px at 406pt");
+        if (panel390.cornerRadiusPoints(0, panel390) != 0)
+            throw new AssertionError("0px");
+        if (panel390.cornerRadiusPoints(500, panel390) != PhoneDisplay.CORNER_MAX)
+            throw new AssertionError("clamp max");
+        if (panel390.cornerRadiusPoints(-1, panel390) != PhoneDisplay.CORNER_DEFAULT)
+            throw new AssertionError("negative px");
+        // Explicit stock --phone-display loses shortSide; fall back to physical panel.
+        PhoneDisplay forced = panel390.effective(
+                java.util.Arrays.asList("--phone-display", "1170x2532@3"));
+        if (forced == null || forced.cornerRadiusPoints(60, panel390) != 22)
+            throw new AssertionError("explicit stock override fallback");
+        if (forced.cornerRadiusPoints(60, null) != PhoneDisplay.CORNER_DEFAULT)
+            throw new AssertionError("missing physical panel");
     }
 }

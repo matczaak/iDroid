@@ -563,6 +563,32 @@ int guest_env(const char* gpath, const char** out) {
     if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
   }
+  // Display corner-radius adapter for SpringBoard, keyboard (InputUI), and UIKit apps
+  // when --corner-radius is set. Respect explicit developer overrides and other adapters.
+  if (identity::phone() && iokit::g_corner_radius >= 0 && !panel::motion_client(gpath)) {
+    std::string_view program(gpath);
+    const bool ui_target =
+        program.ends_with("/SpringBoard.app/SpringBoard") ||
+        program.ends_with("/InputUI.app/InputUI") ||
+        (program.find(".app/") != std::string_view::npos &&
+         (program.starts_with("/Applications/") || program.starts_with("/System/Applications/") ||
+          program.starts_with("/var/containers/Bundle/Application/") ||
+          program.starts_with("/private/var/containers/Bundle/Application/")));
+    if (ui_target) {
+      bool has_insert = false;
+      for (int i = 0; i < n; ++i)
+        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) has_insert = true;
+      char host[path::kMax];
+      if (!has_insert &&
+          path::resolve("/usr/libexec/idroid-corner-radius.dylib", true, host) == 0 &&
+          access(host, R_OK) == 0) {
+        static char corner_env[32];
+        snprintf(corner_env, sizeof corner_env, "IDROID_CORNER_RADIUS=%d", iokit::g_corner_radius);
+        out[n++] = corner_env;
+        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-corner-radius.dylib";
+      }
+    }
+  }
   // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
   // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
   // 39-bit hosts have nothing there either), so a JVM asked for ZGC cannot start ("Failed to
