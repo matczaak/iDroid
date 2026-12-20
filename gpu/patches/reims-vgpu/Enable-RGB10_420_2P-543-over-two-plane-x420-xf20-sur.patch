@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matczaak <pomaranczowedelicje@gmail.com>
+Date: Sun, 20 Dec 2026 14:33:26 +0100
+Subject: [PATCH] Enable RGB10_420_2P (543) over two-plane x420/xf20 surfaces
+
+Add RGB10_420_2P (543) to ycbcr_conversion() as raw 10-bit 4:2:0 codes
+over x420/xf20 two-plane IOSurfaces, matching RGB8_420_2P (540).
+
+Upstream-Status: Pending
+Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index b5e573728de98b281a62ac308aa7c5dffee9a991..810e61c610677288bfde4be381aef58a0570686b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -3535,6 +3535,7 @@ fn ycbcr_conversion(
+     let (video, full, codes, unmatrixed) = match pf {
+         P::YCBCR84202P => (*b"420v", *b"420f", false, true),
+         P::RGB84202P => (*b"420v", *b"420f", true, false),
++        P::RGB104202P => (*b"x420", *b"xf20", true, false),
+         P::RGB84442P => (*b"444v", *b"444f", true, false),
+         P::YCBCR84442P => (*b"444v", *b"444f", false, true),
+         P::YCBCR104202P => (*b"x420", *b"xf20", false, true),
